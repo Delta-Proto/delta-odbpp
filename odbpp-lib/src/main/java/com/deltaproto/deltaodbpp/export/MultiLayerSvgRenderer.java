@@ -3,6 +3,7 @@ package com.deltaproto.deltaodbpp.export;
 import com.deltaproto.deltaodbpp.export.render.Extent;
 import com.deltaproto.deltaodbpp.export.render.FeaturePainter;
 import com.deltaproto.deltaodbpp.export.render.FeaturePainter.Palette;
+import com.deltaproto.deltaodbpp.export.render.MergedArtwork;
 import com.deltaproto.deltaodbpp.model.*;
 import com.deltaproto.deltaodbpp.model.Component;
 import com.deltaproto.deltaodbpp.model.MirrorType;
@@ -179,6 +180,46 @@ public class MultiLayerSvgRenderer {
 
     /** Per-layer colour overrides, keyed by lower-case layer name. */
     private final Map<String, String> layerColors = new HashMap<>();
+
+    private boolean browserOptimized;
+
+    /**
+     * Write the realistic view the way a browser draws cheaply; the picture is the same.
+     *
+     * <p>The default output draws one element per feature (strokes merged in runs) and composes
+     * the board under three luminance masks — drill holes, soldermask, copper finish — each of
+     * which a browser rasterises into an offscreen buffer the size of the board on every
+     * repaint. Optimised, every layer is a few merged paths bucketed on a grid, the outline and
+     * the through holes are one geometric clip path, the soldermask is painted over whole and
+     * its openings painted back as plain fills — laminate, then the copper cut to the openings
+     * in its finish — and clear polarity is resolved as geometry. What it cannot express — text in a job without
+     * a stroke font, an outline it cannot read — falls back to the default output.
+     *
+     * <p>Off by default. The PNG methods always rasterise the default output.
+     */
+    public MultiLayerSvgRenderer setBrowserOptimized(boolean enabled) {
+        this.browserOptimized = enabled;
+        return this;
+    }
+
+    public boolean isBrowserOptimized() {
+        return browserOptimized;
+    }
+
+    private interface SvgSource {
+        String render() throws IOException;
+    }
+
+    /** Runs a render with the default output: Batik gains nothing from the optimised one. */
+    private String defaultOutput(SvgSource source) throws IOException {
+        boolean optimized = browserOptimized;
+        browserOptimized = false;
+        try {
+            return source.render();
+        } finally {
+            browserOptimized = optimized;
+        }
+    }
 
     private static final Map<String, String> LAYER_TYPE_COLORS = new LinkedHashMap<>();
 
@@ -701,8 +742,7 @@ public class MultiLayerSvgRenderer {
         }
 
         // Root SVG
-        writer.write("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-        writer.write(String.format(Locale.US,
+        String header = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" + String.format(Locale.US,
                 "<svg xmlns=\"http://www.w3.org/2000/svg\" " +
                 "width=\"%.2f\" height=\"%.2f\" " +
                 "viewBox=\"%.4f %.4f %.4f %.4f\" " +
@@ -712,7 +752,44 @@ public class MultiLayerSvgRenderer {
                 "data-view=\"realistic\" data-side=\"%s\">\n",
                 pixelWidth, pixelHeight,
                 vbX, vbY, vbW, vbH,
-                topSide ? "top" : "bottom"));
+                topSide ? "top" : "bottom");
+
+        // Only a hole that goes all the way through shows what is behind the board; a blind
+        // one ends on an inner layer and is seen as a dimple in its pad.
+        List<LayerInfo> throughLayers = new ArrayList<>();
+        List<LayerInfo> blindLayers = new ArrayList<>();
+        for (LayerInfo info : drillLayers) {
+            (classifier.drillThrough(info.name) ? throughLayers : blindLayers).add(info);
+        }
+
+        // Paste and stencil: a square foil that reaches STENCIL_MARGIN_MM beyond the board so
+        // it still fills the view when zoomed out.
+        double stencilSide = Math.max(maxX - minX, maxY - minY)
+                + 2 * baseOptions.toOutputUnit(STENCIL_MARGIN_MM);
+        String stencilRect = String.format(Locale.US, "x=\"%.4f\" y=\"%.4f\" width=\"%.4f\" height=\"%.4f\"",
+                (minX + maxX) / 2 - stencilSide / 2, (minY + maxY) / 2 - stencilSide / 2,
+                stencilSide, stencilSide);
+
+        // Viewport with Y-flip (and X-mirror for bottom view so we look at the board from behind).
+        double centerY = (maxY + minY) / 2;
+        double centerX = (maxX + minX) / 2;
+        String transform;
+        if (!topSide) {
+            transform = String.format(Locale.US, "scale(-1,-1) translate(%.4f,%.4f)", -2 * centerX, -2 * centerY);
+        } else {
+            transform = String.format(Locale.US, "scale(1,-1) translate(0,%.4f)", -2 * centerY);
+        }
+
+        if (browserOptimized) {
+            String optimized = renderRealisticOptimized(header, topSide, profilePath, copperLayers,
+                    soldermaskLayers, silkscreenLayers, pasteLayers, throughLayers, blindLayers,
+                    new double[] {vbX - 1, vbY - 1, vbW + 2, vbH + 2}, fullRect, stencilRect, transform);
+            if (optimized != null) {
+                writer.write(optimized);
+                return;
+            }
+        }
+        writer.write(header);
 
         // Each layer's artwork is written once, colourless, and placed with <use> wherever
         // the stack needs it: copper is drawn twice (under the mask and as the finish in its
@@ -724,13 +801,6 @@ public class MultiLayerSvgRenderer {
         List<Artwork> soldermask = artworks(soldermaskLayers, "sm", side, art, false);
         List<Artwork> silkscreen = artworks(silkscreenLayers, "ss", side, art, false);
         List<Artwork> paste = artworks(pasteLayers, "paste", side, art, false);
-        // Only a hole that goes all the way through shows what is behind the board; a blind
-        // one ends on an inner layer and is seen as a dimple in its pad.
-        List<LayerInfo> throughLayers = new ArrayList<>();
-        List<LayerInfo> blindLayers = new ArrayList<>();
-        for (LayerInfo info : drillLayers) {
-            (classifier.drillThrough(info.name) ? throughLayers : blindLayers).add(info);
-        }
         List<Artwork> drills = artworks(throughLayers, "drill", side, art, false);
         List<Artwork> blindDrills = artworks(blindLayers, "blind", side, art, false);
 
@@ -791,14 +861,7 @@ public class MultiLayerSvgRenderer {
         }
 
         // Paste and stencil. The paste artwork is used twice: as paste over the finished
-        // board, and in black to cut the apertures out of a stencil sheet, a square foil
-        // that reaches STENCIL_MARGIN_MM beyond the board so it still fills the view when
-        // zoomed out.
-        double stencilSide = Math.max(maxX - minX, maxY - minY)
-                + 2 * baseOptions.toOutputUnit(STENCIL_MARGIN_MM);
-        String stencilRect = String.format(Locale.US, "x=\"%.4f\" y=\"%.4f\" width=\"%.4f\" height=\"%.4f\"",
-                (minX + maxX) / 2 - stencilSide / 2, (minY + maxY) / 2 - stencilSide / 2,
-                stencilSide, stencilSide);
+        // board, and in black to cut the apertures out of the stencil sheet.
         if (!paste.isEmpty()) {
             for (Artwork a : paste) {
                 writeArtwork(a, art, writer);
@@ -825,16 +888,6 @@ public class MultiLayerSvgRenderer {
 
         writer.write("</defs>\n");
 
-        // Viewport with Y-flip (and X-mirror for bottom view so we look at the board from behind).
-        double centerY = (maxY + minY) / 2;
-        double centerX = (maxX + minX) / 2;
-
-        String transform;
-        if (!topSide) {
-            transform = String.format(Locale.US, "scale(-1,-1) translate(%.4f,%.4f)", -2 * centerX, -2 * centerY);
-        } else {
-            transform = String.format(Locale.US, "scale(1,-1) translate(0,%.4f)", -2 * centerY);
-        }
         writer.write(String.format(Locale.US, "<g id=\"viewport\" transform=\"%s\" stroke-width=\"0\">\n", transform));
 
         // Board group: clip to outline, punch drill holes via mask
@@ -921,6 +974,202 @@ public class MultiLayerSvgRenderer {
 
         writer.write("</g>\n"); // close viewport
         writer.write("</svg>\n");
+    }
+
+    /**
+     * The realistic view as {@link #setBrowserOptimized} describes it, or null when it cannot
+     * be expressed that way and the default output must be written instead.
+     *
+     * <p>Same stack, painted differently. The default composes copper, finish and mask through
+     * masks; here the board is laid down in order and the soldermask openings are painted back:
+     * substrate, copper, blind holes, the mask sheet with its legend over everything, and then
+     * the openings in the laminate colour, the copper inside them in its finish colour and the
+     * blind holes inside them again — exactly what the openings show in the default output.
+     */
+    private String renderRealisticOptimized(String header, boolean topSide, String profilePath,
+            List<LayerInfo> copperLayers, List<LayerInfo> soldermaskLayers,
+            List<LayerInfo> silkscreenLayers, List<LayerInfo> pasteLayers,
+            List<LayerInfo> throughLayers, List<LayerInfo> blindLayers,
+            double[] frame, String fullRect, String stencilRect, String transform) {
+        FeaturePainter art = newPainter();
+        String side = topSide ? "top" : "bottom";
+        SideColors sideColors = colorsFor(topSide);
+        String smColor = sideColors.mask();
+        String ssColor = sideColors.silkscreen();
+        StringBuilder defs = new StringBuilder();
+        StringBuilder body = new StringBuilder();
+        try {
+            java.awt.Shape board;
+            try {
+                board = org.apache.batik.parser.AWTPathProducer.createShape(
+                        new StringReader(profilePath), java.awt.geom.PathIterator.WIND_NON_ZERO);
+            } catch (IOException | RuntimeException e) {
+                return null;
+            }
+            List<MergedArtwork> copper = new ArrayList<>();
+            for (LayerInfo info : copperLayers) {
+                boolean negative = info.matrixLayer != null
+                        && "NEGATIVE".equalsIgnoreCase(info.matrixLayer.getPolarity());
+                copper.add(negative
+                        ? MergedArtwork.negative(art, info.layer.getFeatures(), frame[0], frame[1], frame[2], frame[3])
+                        : MergedArtwork.of(art, info.layer.getFeatures()));
+            }
+            List<MergedArtwork> soldermask = merged(art, soldermaskLayers);
+            List<MergedArtwork> silkscreen = ssColor != null ? merged(art, silkscreenLayers) : List.of();
+            List<MergedArtwork> paste = merged(art, pasteLayers);
+            List<MergedArtwork> drills = merged(art, throughLayers);
+            List<MergedArtwork> blind = merged(art, blindLayers);
+            boolean hasSoldermask = !soldermask.isEmpty();
+            boolean hasLegend = ssColor != null && !silkscreen.isEmpty();
+
+            // The board, its through holes included, as one geometric clip.
+            String clip = drills.isEmpty() ? profilePath
+                    : MergedArtwork.boardClip(art, board, profilePath, drills);
+            defs.append("  <clipPath id=\"board-outline\" clipPathUnits=\"userSpaceOnUse\">\n")
+                    .append("    <path d=\"").append(clip).append("\"/>\n  </clipPath>\n");
+
+            // The mask openings: what the laminate and the finish show through.
+            MergedArtwork.Openings openings = MergedArtwork.Openings.of(art, soldermask);
+
+            body.append(String.format(Locale.US,
+                    "<g id=\"viewport\" transform=\"%s\" stroke-width=\"0\">\n", transform));
+            body.append("  <g id=\"board\" clip-path=\"url(#board-outline)\">\n");
+            body.append("    <g data-stack-layer=\"substrate\">\n");
+            body.append(String.format("      <rect %s fill=\"%s\"/>\n", fullRect, FR4_COLOR));
+            body.append("    </g>\n");
+
+            // Copper: bare metal under a soldermask; finished everywhere on a side without one.
+            body.append("    <g data-stack-layer=\"copper\">\n");
+            String copperColor = hasSoldermask ? COPPER_COLOR : COPPER_FINISH_COLOR;
+            for (int i = 0; i < copper.size(); i++) {
+                writeMerged(body, defs, copper.get(i), copperLayers.get(i), copperColor, "",
+                        "m-" + side + "-cu" + i + "-", frame);
+            }
+            body.append("    </g>\n");
+            writeBlind(body, defs, blind, blindLayers, side + "-b", frame);
+
+            // The mask sheet and the legend go down whole, over everything.
+            if (hasSoldermask && (smColor != null || hasLegend)) {
+                body.append("    <g data-stack-layer=\"soldermask\">\n");
+                if (smColor != null) {
+                    body.append(String.format(Locale.US,
+                            "      <rect class=\"pcb-soldermask\" %s fill=\"%s\" opacity=\"%.2f\"/>\n",
+                            fullRect, smColor, SOLDERMASK_OPACITY));
+                }
+                if (hasLegend) {
+                    writeLegend(body, defs, silkscreen, silkscreenLayers, ssColor, side, frame);
+                }
+                body.append("    </g>\n");
+            } else if (!hasSoldermask && hasLegend) {
+                writeLegend(body, defs, silkscreen, silkscreenLayers, ssColor, side, frame);
+            }
+
+            // Where the mask is open there is no mask and no legend: the laminate, the copper in
+            // its finish, and the blind holes in it, painted back. Each is cut to the openings in
+            // advance, so nothing here needs a clip.
+            if (!openings.isEmpty()) {
+                body.append("    <g data-stack-layer=\"openings\">\n");
+                for (int i = 0; i < soldermask.size(); i++) {
+                    writeMerged(body, defs, soldermask.get(i), soldermaskLayers.get(i), FR4_COLOR, "  ",
+                            "m-" + side + "-sm" + i + "-", frame);
+                }
+                body.append("      <g data-stack-layer=\"copper-finish\">\n");
+                for (int i = 0; i < copper.size(); i++) {
+                    writeMerged(body, defs, copper.get(i).within(openings), copperLayers.get(i),
+                            COPPER_FINISH_COLOR, "  ", "m-" + side + "-cf" + i + "-", frame);
+                }
+                body.append("      </g>\n");
+                List<MergedArtwork> blindOpen = new ArrayList<>();
+                for (MergedArtwork b : blind) {
+                    blindOpen.add(b.within(openings));
+                }
+                writeBlind(body, defs, blindOpen, blindLayers, side + "-bf", frame);
+                body.append("    </g>\n");
+            }
+            body.append("  </g>\n");
+
+            // Paste and stencil, hidden, as in the default output.
+            if (!paste.isEmpty()) {
+                List<String> ids = new ArrayList<>();
+                for (int i = 0; i < paste.size(); i++) {
+                    String id = "art-" + side + "-paste-" + i;
+                    ids.add(id);
+                    StringBuilder pasteArt = new StringBuilder();
+                    paste.get(i).write(pasteArt, defs, "    ", "m-" + side + "-paste" + i + "-", frame);
+                    defs.append("  <g id=\"").append(id).append("\">\n").append(pasteArt).append("  </g>\n");
+                }
+                defs.append("  <mask id=\"stencil-mask\" maskUnits=\"userSpaceOnUse\" ").append(stencilRect)
+                        .append(" maskContentUnits=\"userSpaceOnUse\">\n");
+                defs.append("    <rect ").append(stencilRect).append(" fill=\"white\"/>\n");
+                for (String id : ids) {
+                    defs.append("    <use href=\"#").append(id).append("\" color=\"black\"/>\n");
+                }
+                defs.append("  </mask>\n");
+                body.append("  <g class=\"pcb-paste\" data-stack-layer=\"paste\" display=\"none\">\n");
+                for (int i = 0; i < ids.size(); i++) {
+                    body.append(String.format("      <g data-layer-name=\"%s\" color=\"%s\">\n",
+                            escapeAttr(pasteLayers.get(i).name), PASTE_COLOR));
+                    body.append("        <use href=\"#").append(ids.get(i)).append("\"/>\n");
+                    body.append("      </g>\n");
+                }
+                body.append("  </g>\n");
+                body.append("  <g class=\"pcb-stencil\" data-stack-layer=\"stencil\" display=\"none\">\n");
+                body.append("    <rect ").append(stencilRect).append(" fill=\"").append(STENCIL_COLOR)
+                        .append("\" mask=\"url(#stencil-mask)\"/>\n");
+                body.append("  </g>\n");
+            }
+            body.append("</g>\n");
+        } catch (MergedArtwork.UnsupportedException e) {
+            return null;
+        }
+        StringBuilder svg = new StringBuilder(header.length() + defs.length() + body.length() + 32);
+        svg.append(header).append("<defs>\n").append(defs).append("</defs>\n").append(body).append("</svg>\n");
+        return svg.toString();
+    }
+
+    private static List<MergedArtwork> merged(FeaturePainter art, List<LayerInfo> layers) {
+        List<MergedArtwork> result = new ArrayList<>();
+        for (LayerInfo info : layers) {
+            result.add(MergedArtwork.of(art, info.layer.getFeatures()));
+        }
+        return result;
+    }
+
+    /** One layer's merged artwork in its own group, coloured through {@code color}. */
+    private static void writeMerged(StringBuilder body, StringBuilder defs, MergedArtwork artwork,
+                                    LayerInfo info, String color, String indent, String maskId,
+                                    double[] frame) {
+        body.append(indent).append(String.format("      <g data-layer-name=\"%s\" color=\"%s\">\n",
+                escapeAttr(info.name), color));
+        artwork.write(body, defs, indent + "        ", maskId, frame);
+        body.append(indent).append("      </g>\n");
+    }
+
+    private static void writeBlind(StringBuilder body, StringBuilder defs, List<MergedArtwork> blind,
+                                   List<LayerInfo> layers, String id, double[] frame) {
+        if (blind.isEmpty()) {
+            return;
+        }
+        body.append(String.format(Locale.US,
+                "    <g data-stack-layer=\"blind-holes\" opacity=\"%.2f\">\n", BLIND_HOLE_OPACITY));
+        for (int i = 0; i < blind.size(); i++) {
+            writeMerged(body, defs, blind.get(i), layers.get(i), BLIND_HOLE_COLOR, "",
+                    "m-" + id + i + "-", frame);
+        }
+        body.append("    </g>\n");
+    }
+
+    /** The legend, one group per layer, tagged so a viewer can recolour it. */
+    private static void writeLegend(StringBuilder body, StringBuilder defs, List<MergedArtwork> silkscreen,
+                                    List<LayerInfo> layers, String color, String side, double[] frame) {
+        for (int i = 0; i < silkscreen.size(); i++) {
+            body.append(String.format(
+                    "      <g class=\"pcb-silkscreen\" data-stack-layer=\"silkscreen\" data-layer-name=\"%s\" "
+                            + "fill=\"%s\" stroke=\"%s\" color=\"%s\">\n",
+                    escapeAttr(layers.get(i).name), color, color, color));
+            silkscreen.get(i).write(body, defs, "        ", "m-" + side + "-ss" + i + "-", frame);
+            body.append("      </g>\n");
+        }
     }
 
     /** One layer's drawing in the realistic view, defined once and referenced by id. */
@@ -1326,7 +1575,7 @@ public class MultiLayerSvgRenderer {
      * @throws IllegalStateException if the job has neither a renderable board nor a profile
      */
     public byte[] renderAssemblySidePng(Job job, boolean topSide, int widthPx, int heightPx) throws IOException {
-        String svg = renderAssemblySvg(job, topSide);
+        String svg = defaultOutput(() -> renderAssemblySvg(job, topSide));
         if (svg.isBlank() || svg.contains("<!-- Empty design -->")) {
             throw new IllegalStateException(
                     "Cannot rasterise: assembly " + (topSide ? "top" : "bottom") +
@@ -1360,9 +1609,11 @@ public class MultiLayerSvgRenderer {
      * @throws IllegalStateException if the job has no profile or no renderable layers
      */
     public byte[] renderRealisticSidePng(Job job, boolean topSide, int widthPx, int heightPx) throws IOException {
-        StringWriter svgWriter = new StringWriter();
-        renderRealisticJob(job, topSide, svgWriter);
-        String svg = svgWriter.toString();
+        String svg = defaultOutput(() -> {
+            StringWriter svgWriter = new StringWriter();
+            renderRealisticJob(job, topSide, svgWriter);
+            return svgWriter.toString();
+        });
         if (svg.isBlank() || svg.contains("<!-- Empty design -->")) {
             throw new IllegalStateException(
                     "Cannot rasterise: realistic " + (topSide ? "top" : "bottom") +
@@ -1478,9 +1729,11 @@ public class MultiLayerSvgRenderer {
                     "At least one of widthPx/heightPx must be positive");
         }
 
-        StringWriter svgWriter = new StringWriter();
-        renderRealisticJob(job, topSide, svgWriter);
-        String svg = svgWriter.toString();
+        String svg = defaultOutput(() -> {
+            StringWriter svgWriter = new StringWriter();
+            renderRealisticJob(job, topSide, svgWriter);
+            return svgWriter.toString();
+        });
         if (svg.isBlank() || svg.contains("<!-- Empty design -->")) {
             throw new IllegalStateException(
                     "Cannot rasterise: realistic " + (topSide ? "top" : "bottom") +

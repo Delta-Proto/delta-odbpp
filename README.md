@@ -141,6 +141,11 @@ MultiLayerSvgRenderer.forTopView().renderJob(job, Path.of("top.svg"));
 byte[] topPng = new MultiLayerSvgRenderer().renderRealisticSidePng(job, true, 1024);
 Files.write(Path.of("board-top.png"), topPng);
 
+// Realistic SVG to inline in a web page: the same picture, written for a browser
+// (merged paths, no luminance masks) — far cheaper to load, pan and zoom
+StringWriter svg = new StringWriter();
+new MultiLayerSvgRenderer().setBrowserOptimized(true).renderRealisticJob(job, true, svg);
+
 // Assembly view: the realistic board with its components, top and bottom
 MultiLayerSvgRenderer renderer = new MultiLayerSvgRenderer();
 Files.writeString(Path.of("assembly-top.svg"), renderer.renderAssemblySvg(job, true));

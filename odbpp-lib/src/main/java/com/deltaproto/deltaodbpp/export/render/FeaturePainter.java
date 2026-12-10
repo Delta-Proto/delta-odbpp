@@ -95,9 +95,9 @@ public final class FeaturePainter {
         }
     }
 
-    private static final int MAX_SYMBOL_NESTING = 4;
+    static final int MAX_SYMBOL_NESTING = 4;
     /** Width used for a stroke whose symbol cannot be resolved, as in the Gerber converter. */
-    private static final double FALLBACK_STROKE_MM = 0.1;
+    static final double FALLBACK_STROKE_MM = 0.1;
     /** Rings with less area than this (mm²) are slivers some exporters pad surfaces with. */
     private static final double MIN_RING_AREA = 1e-9;
     private static final int FLUSH_AT = 1 << 16;
@@ -105,23 +105,23 @@ public final class FeaturePainter {
      * Strokes thinner than this (mm) have no width to speak of: CAD systems draw document
      * and drawing layers with a zero or near-zero line, meaning "as thin as the device draws".
      */
-    private static final double HAIRLINE_BELOW_MM = 0.001;
+    static final double HAIRLINE_BELOW_MM = 0.001;
 
-    private final double u;
+    final double u;
     private final int decimals;
-    private final long pow;
+    final long pow;
     private final Map<String, Symbol> userSymbols;
-    private final Map<Character, StandardFont.CharacterDefinition> glyphs = new HashMap<>();
-    private final double fontXSize;
-    private final double fontYSize;
-    private final double defaultPadSizeMm;
+    final Map<Character, StandardFont.CharacterDefinition> glyphs = new HashMap<>();
+    final double fontXSize;
+    final double fontYSize;
+    final double defaultPadSizeMm;
     private final Map<Features, Map<Integer, SymbolInfo>> symbolCache = new IdentityHashMap<>();
     private final Map<Features, Boolean> clearCache = new IdentityHashMap<>();
 
-    private boolean skipText;
+    boolean skipText;
     private boolean compact;
     private double fallbackFontSizeMm = 1.27;
-    private double hairlineMm;
+    double hairlineMm;
 
     /**
      * @param unitsPerMm       output units per millimetre (1 for mm output, 1/25.4 for inch)
@@ -180,7 +180,7 @@ public final class FeaturePainter {
         return this;
     }
 
-    private double strokeWidth(SymbolInfo info) {
+    double strokeWidth(SymbolInfo info) {
         double mm = info.strokeMm;
         return (mm < HAIRLINE_BELOW_MM && hairlineMm > mm ? hairlineMm : mm) * u;
     }
@@ -915,7 +915,7 @@ public final class FeaturePainter {
         }
     }
 
-    private static boolean onlyHoles(List<Ring> rings) {
+    static boolean onlyHoles(List<Ring> rings) {
         if (rings.isEmpty()) {
             return false;
         }
@@ -928,7 +928,7 @@ public final class FeaturePainter {
     }
 
     /** One closed contour in millimetres; segment i runs from point i to point i + 1. */
-    private static final class Ring {
+    static final class Ring {
         boolean hole;
         double area;
         double[] x;
@@ -941,7 +941,7 @@ public final class FeaturePainter {
     }
 
     /** The contours of a surface that enclose any area. */
-    private static List<Ring> rings(Surface surface) {
+    static List<Ring> rings(Surface surface) {
         List<Ring> rings = new ArrayList<>();
         if (surface.getPolygons() == null) {
             return rings;
@@ -991,7 +991,7 @@ public final class FeaturePainter {
     }
 
     /** Signed sweep of an arc in radians, positive counter-clockwise; ±2π for a full circle. */
-    private static double sweep(double xs, double ys, double xe, double ye,
+    static double sweep(double xs, double ys, double xe, double ye,
                                 double xc, double yc, boolean clockwise) {
         if (xs == xe && ys == ye) {
             return clockwise ? -2 * Math.PI : 2 * Math.PI;
@@ -1112,9 +1112,9 @@ public final class FeaturePainter {
         sb.append("/>\n");
     }
 
-    private static final String CODE39_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-. $/+%*";
+    static final String CODE39_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-. $/+%*";
     /** Bar, space, bar, ... widths of each Code 39 character: narrow or wide. */
-    private static final String[] CODE39_WIDTHS = {
+    static final String[] CODE39_WIDTHS = {
         "nnnwwnwnn", "wnnwnnnnw", "nnwwnnnnw", "wnwwnnnnn", "nnnwwnnnw", "wnnwwnnnn", "nnwwwnnnn",
         "nnnwnnwnw", "wnnwnnwnn", "nnwwnnwnn", "wnnnnwnnw", "nnwnnwnnw", "wnwnnwnnn", "nnnnwwnnw",
         "wnnnwwnnn", "nnwnwwnnn", "nnnnnwwnw", "wnnnnwwnn", "nnwnnwwnn", "nnnnwwwnn", "wnnnnnnww",
@@ -1123,7 +1123,7 @@ public final class FeaturePainter {
         "nwwnwnnnn", "nwnnnnwnw", "wwnnnnwnn", "nwwnnnwnn", "nwnwnwnnn", "nwnwnnnwn", "nwnnnwnwn",
         "nnnwnwnwn", "nwnnwnwnn"
     };
-    private static final int CODE39_WIDE = 3;
+    static final int CODE39_WIDE = 3;
 
     /**
      * A barcode as Code 39 bars (the only symbology ODB++ defines): the text between a
@@ -1177,13 +1177,15 @@ public final class FeaturePainter {
     // Symbols
     // ------------------------------------------------------------------------------------------
 
-    private static final class SymbolInfo {
+    static final class SymbolInfo {
         /** A standard symbol the painter draws itself. */
         OdbSymbolShape shape;
         /** A user-defined symbol. */
         Symbol user;
         /** Any other standard symbol: path data of its outline; empty when it draws nothing. */
         String outline;
+        /** The same outline as geometry, in mm. */
+        Shape outlineShape;
         boolean outlineHasHoles;
         /** The box of the outline about the symbol's origin, in mm; null when it is empty. */
         double[] outlineBox;
@@ -1193,11 +1195,11 @@ public final class FeaturePainter {
         double strokeMm;
     }
 
-    private Map<Integer, SymbolInfo> symbolsOf(Features features) {
+    Map<Integer, SymbolInfo> symbolsOf(Features features) {
         return symbolCache.computeIfAbsent(features, f -> new HashMap<>());
     }
 
-    private SymbolInfo info(Features features, Map<Integer, SymbolInfo> cache, int symbolNumber) {
+    SymbolInfo info(Features features, Map<Integer, SymbolInfo> cache, int symbolNumber) {
         SymbolInfo info = cache.get(symbolNumber);
         if (info != null) {
             return info;
@@ -1213,6 +1215,7 @@ public final class FeaturePainter {
             if (info.user == null) {
                 Shape outline = StandardSymbolOutline.of(name, features.symbolUnitToMm(symbolNumber));
                 if (outline != null) {
+                    info.outlineShape = outline;
                     info.outline = pathData(outline);
                     info.outlineHasHoles = info.outline.indexOf('M', 1) > 0;
                     Rectangle2D box = outline.getBounds2D();
